@@ -115,10 +115,11 @@ class CenturionTransport:
 		self.raw.close()
 
 
-def _collection(desc):
-	"""(first usage page, first usage, first report id or 0) of a HID report descriptor."""
-	page = usage = rid = None
-	i = 0
+def _collection(desc, target=None):
+	"""(usage page, usage, first report id or 0) of the matching top-level collection."""
+	page = usage = None
+	collection = None
+	depth = i = 0
 	while i < len(desc):
 		prefix = desc[i]
 		if prefix == 0xFE:
@@ -127,14 +128,24 @@ def _collection(desc):
 		size = (0, 1, 2, 4)[prefix & 3]
 		data = int.from_bytes(desc[i + 1:i + 1 + size], 'little')
 		tag = prefix & 0xFC
-		if tag == 0x04 and page is None:
+		if tag == 0x04:
 			page = data
-		elif tag == 0x08 and usage is None:
+		elif tag == 0x08:
 			usage = data
-		elif tag == 0x84 and rid is None:
-			rid = data
+		elif tag == 0xA0:  # Collection
+			if depth == 0:
+				collection = (page, usage)
+			depth += 1
+		elif tag == 0x84 and depth and (target is None or collection == target):
+			return (*collection, data)
+		elif tag == 0xC0 and depth:  # End Collection
+			depth -= 1
+			if depth == 0 and (target is None or collection == target):
+				return (*collection, 0)
+		if prefix & 0x0C == 0:  # Local items expire after each Main item.
+			usage = None
 		i += 1 + size
-	return page, usage, rid or 0
+	return None, None, 0
 
 
 def find(usb_port, pid):
@@ -152,7 +163,7 @@ def find(usb_port, pid):
 			continue
 		try:
 			with open(os.path.join(SYS_HIDRAW, name, 'device', 'report_descriptor'), 'rb') as f:
-				page, usage, rid = _collection(f.read())
+				page, usage, rid = _collection(f.read(), entry[:2])
 		except OSError:
 			continue
 		if (page, usage) == entry[:2]:
