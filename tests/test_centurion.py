@@ -2,6 +2,9 @@
 import os
 import sys
 import unittest
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
@@ -11,6 +14,39 @@ import hidpp  # noqa: E402
 
 PRO_X2 = centurion.ENTRIES[0x0AF7]
 G325 = centurion.ENTRIES[0x0B21]
+
+
+# Linux hidraw report descriptor captured from a physical G735 (046d:0ad8).
+G735_DESCRIPTOR = bytes.fromhex("""
+05 0c 09 01 a1 01 85 01 09 e9 09 ea 09 e2 75 01
+95 03 15 00 25 01 81 02 09 b6 09 cd 09 b5 81 02
+75 1a 95 01 81 03 c0 06 03 ff 09 03 a1 01 09 28
+a1 02 85 65 09 29 09 2a 09 2b 75 01 95 03 81 02
+75 05 95 01 81 03 c0 c0 09 02 a1 01 09 1e a1 02
+85 64 09 1f 75 04 25 0d 81 02 75 01 95 04 81 03
+c0 c0 09 01 a1 01 09 0c a1 02 85 f2 09 0a 95 01
+75 08 25 0f 81 02 09 0b 25 06 81 02 09 14 95 0c
+26 ff 00 81 02 09 15 95 20 81 02 c0 09 0c a1 02
+85 f2 09 0a 95 01 25 0f 91 02 09 0b 25 06 91 02
+09 14 95 0c 26 ff 00 91 02 09 15 95 20 91 02 c0
+09 0c a1 02 85 f2 09 0a 95 01 25 0f b1 02 09 0b
+25 06 b1 02 09 14 95 0c 26 ff 00 b1 02 09 15 95
+20 b1 02 c0 09 0c a1 02 85 f3 09 0a 95 01 25 0f
+81 02 09 0b 25 06 81 02 09 14 95 0c 26 ff 00 81
+02 09 15 96 00 01 81 02 c0 09 0c a1 02 85 f3 09
+0a 95 01 25 0f 91 02 09 0b 25 06 91 02 09 14 95
+0c 26 ff 00 91 02 09 15 96 00 01 91 02 c0 09 0c
+a1 02 85 f3 09 0a 95 01 25 0f b1 02 09 0b 25 06
+b1 02 09 14 95 0c 26 ff 00 b1 02 09 15 96 00 01
+b1 02 c0 c0 06 00 ff 09 01 a1 01 09 0c a1 02 85
+f0 09 50 95 01 b1 02 09 51 a1 02 05 0a 19 01 29
+0c 95 0c b1 02 c0 c0 06 00 ff 09 0c a1 02 85 f1
+09 52 a1 02 05 0a 19 01 2a 00 01 96 00 01 b1 02
+c0 c0 06 00 ff 09 0c a1 02 85 f0 09 50 95 01 81
+02 09 51 a1 02 05 0a 19 01 29 0c 95 0c 81 02 c0
+06 00 ff 09 52 a1 02 05 0a 19 01 29 20 95 20 81
+02 c0 c0 c0
+""")
 
 
 class FakeHeadset:
@@ -170,6 +206,34 @@ class CenturionTest(unittest.TestCase):
 	def test_descriptor_collection(self):
 		desc = bytes([0x06, 0xA0, 0xFF, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x51, 0xC0])
 		self.assertEqual(centurion._collection(desc), (0xFFA0, 1, 0x51))
+
+	def test_g735_descriptor_discovery(self):
+		self.assertEqual(len(G735_DESCRIPTOR), 0x1B4)
+		self.assertEqual(centurion._collection(G735_DESCRIPTOR), (0x0C, 1, 1))
+		self.assertEqual(centurion._collection(G735_DESCRIPTOR, (0xFF03, 1)), (0xFF03, 1, 0xF2))
+		self.assertEqual(centurion._collection(G735_DESCRIPTOR, (0xFF03, 3)), (0xFF03, 3, 0x65))
+		self.assertEqual(centurion._collection(G735_DESCRIPTOR, (0xFFA0, 1)), (None, None, 0))
+
+	def test_find_g735_on_usb_port(self):
+		with tempfile.TemporaryDirectory() as tmp:
+			root = Path(tmp)
+			hidraw = root / 'hidraw'
+			port = '1-3.1.3'
+			for name, usb_port in (('hidraw1', '1-3.1.2'), ('hidraw2', port)):
+				device = root / (usb_port + ':1.0') / '0003:046D:0AD8.0158'
+				device.mkdir(parents=True)
+				(device / 'report_descriptor').write_bytes(G735_DESCRIPTOR)
+				(hidraw / name).mkdir(parents=True)
+				(hidraw / name / 'device').symlink_to(device)
+			with patch.object(centurion, 'SYS_HIDRAW', str(hidraw)):
+				self.assertEqual(centurion.find(port, 0x0AD8), ('/dev/hidraw2', 0xF2))
+				self.assertIsNone(centurion.find(port, 0x0AF7))
+				self.assertIsNone(centurion.find('1-3.1.4', 0x0AD8))
+
+	def test_matching_collection_does_not_borrow_report_id(self):
+		desc = bytes.fromhex('06 a0 ff 09 01 a1 01 c0 09 02 a1 01 85 51 c0')
+		self.assertEqual(centurion._collection(desc, (0xFFA0, 1)), (0xFFA0, 1, 0))
+		self.assertEqual(centurion._collection(desc, (0xFFA0, 2)), (0xFFA0, 2, 0x51))
 
 
 if __name__ == '__main__':
